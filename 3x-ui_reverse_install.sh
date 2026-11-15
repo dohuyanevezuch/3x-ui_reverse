@@ -6,7 +6,7 @@ set -Eeuo pipefail
 umask 077
 
 # Release version = the git tag of the commit this file comes from.
-VERSION=v2.10.1
+VERSION=v2.11.0
 # GitHub repository (owner/name) that publishes tagged releases of this script.
 # Can also be set from the "Версия" screen or with XR_REPO=owner/name.
 DEFAULT_REPO='dohuyanevezuch/3x-ui_reverse'
@@ -3815,6 +3815,66 @@ dns_standalone(){
   DOMAIN=$entered DNS_MODE=standalone dns_check_screen || :
   DOMAIN=''
 }
+
+install_docker(){
+  local codename=$1 arch=$2; shift 2
+  local key=$UI_DIR/docker.asc sources=$UI_DIR/docker.sources
+  run apt-get update || return 1
+  run env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl || return 1
+  run install -d -m 0755 /etc/apt/keyrings || return 1
+  run curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o "$key" || return 1
+  run install -m 0644 "$key" /etc/apt/keyrings/docker.asc || return 1
+  cat >"$sources" <<EOF || return 1
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $codename
+Components: stable
+Architectures: $arch
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+  run install -m 0644 "$sources" /etc/apt/sources.list.d/docker.sources || return 1
+  run apt-get -o APT::Update::Error-Mode=any update || return 1
+  if (($#)); then
+    run env DEBIAN_FRONTEND=noninteractive apt-get remove -y "$@" || return 1
+  fi
+  run env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
+  systemctl is-active --quiet docker || run systemctl start docker || return 1
+  run docker --host unix:///var/run/docker.sock run --rm hello-world
+}
+
+docker_install_screen(){
+  local title='Установка Docker' codename arch pkg status
+  local question='Установить Docker Engine, Buildx и Docker Compose из официального APT-репозитория Docker?'
+  local -a conflicts=()
+  if ! codename=$(. /etc/os-release && [[ ${ID:-} == ubuntu ]] && printf '%s' "${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"); then
+    tui_msg "$title" 'Этот способ установки Docker доступен только на Ubuntu.'
+    return 0
+  fi
+  if [[ -z "$codename" ]] || ! arch=$(dpkg --print-architecture) || [[ -z "$arch" ]]; then
+    tui_msg "$title" 'Не удалось определить кодовое имя или архитектуру Ubuntu.'
+    return 0
+  fi
+
+  for pkg in docker.io docker-compose docker-compose-v2 docker-doc docker-buildx podman-docker containerd runc; do
+    status=$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null) || continue
+    case "$status" in
+      not-installed|config-files) ;;
+      *) conflicts+=("$pkg") ;;
+    esac
+  done
+  if ((${#conflicts[@]})); then
+    question+=$'\n\n'"Будут удалены конфликтующие пакеты: ${conflicts[*]}.
+Их удаление может остановить запущенные контейнеры."
+  fi
+  tui_yesno "$title" "$question" 'Установить' 'Отмена' no || return 0
+  if with_progress "$title" 'Установка пакетов и проверка hello-world' install_docker "$codename" "$arch" "${conflicts[@]}"; then
+    tui_msg "$title" '{green}✓ Docker Engine, Buildx и Docker Compose установлены. Проверка hello-world прошла успешно.{/}'
+  else
+    tui_msg "$title" "{red}Не удалось завершить установку или проверку Docker.{/}"$'\n\n'"Журнал: $LOG"
+  fi
+}
+
 start_menu(){
   first_run_prepare
   local ch os
@@ -3832,6 +3892,7 @@ start_menu(){
 {dim}$os · $(hostname 2>/dev/null || echo VPS){/}$head_extra" \
          "${mig_item[@]}" \
          "${inst_item[@]}" \
+         docker $'Установка Docker\t{dim}Docker Engine и Compose на Ubuntu{/}' \
          dns $'Проверить DNS-записи\t{dim}куда указывает домен в 16 DNS мира{/}' \
          diag $'Диагностика сервера\t{dim}iPerf3 до РФ, IP Region{/}' \
          quit '{dim}Выход{/}') || return 0
@@ -3842,6 +3903,7 @@ start_menu(){
       migrate)
         if migrate_flow && [[ -f "$STATE" ]]; then manager; return 0; fi
         MIGRATING=0; DOMAIN='' ;;
+      docker) docker_install_screen ;;
       dns) dns_standalone ;;
       diag) menu_diag ;;
       quit) return 0 ;;
@@ -11126,6 +11188,7 @@ manager(){
          diag $'Диагностика сервера\t{dim}iPerf3 до РФ, IP Region{/}' \
          '#Система' '' \
          settings $'Настройки панели\t{dim}порты, пути, логин{/}' \
+         docker $'Установка Docker\t{dim}Docker Engine и Compose на Ubuntu{/}' \
          service $'Обслуживание\t{dim}перезапуск, переустановка{/}' \
          version "$(version_label)" \
          remove $'{red}Удаление{/}\t{dim}прокси, 3x-ui, всё{/}' \
@@ -11142,6 +11205,7 @@ manager(){
       nodes) menu_nodes ;;
       diag) menu_diag ;;
       settings) menu_settings ;;
+      docker) docker_install_screen ;;
       service) menu_service ;;
       version) menu_version ;;
       remove) menu_remove ;;
