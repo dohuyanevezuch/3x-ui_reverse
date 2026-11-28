@@ -6,7 +6,8 @@ set -Eeuo pipefail
 umask 077
 
 # Release version = the git tag of the commit this file comes from.
-VERSION=v2.11.0
+VERSION=v2.12.1
+SOURCE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P || :)
 # GitHub repository (owner/name) that publishes tagged releases of this script.
 # Can also be set from the "Версия" screen or with XR_REPO=owner/name.
 DEFAULT_REPO='dohuyanevezuch/3x-ui_reverse'
@@ -30,6 +31,7 @@ PDF_FILE=$BASE/panel.pdf         # the same parameters as a styled PDF
 NODE_TOKEN=$BASE/node.token     # node-sync API token handed to a master panel
 PAIR_ACTIVE=$BASE/pair.active   # pairing files currently published on the stub site
 HELPER_ENV=$BASE/helper.env
+CONTROL_PATH='' CONTROL_PORT='' WEBUI_ENABLED=''
 API_TOKEN=$BASE/api.token
 ACCESS_LOG=/var/log/x-ui/3xr-access.log
 ACTIVITY_UNIT=3x-ui-reverse-activity
@@ -145,6 +147,14 @@ ui_markup_colors(){
 }
 ui_init(){
   [[ -n $UI_MODE ]] && return 0
+  if [[ "$UI_WANT" == remote ]]; then
+    [[ $EUID -eq 0 && -d "${XR_REMOTE_DIR:-}" && -O "$XR_REMOTE_DIR" ]] || return 1
+    [[ -f "$BASE/controlplane/xrserver/bridge.py" ]] || return 1
+    UI_DIR=$(mktemp -d "$XR_REMOTE_DIR/ui.XXXXXXXX") || return 1
+    UI_MODE=remote; TUI_OK=1
+    ui_markup_colors
+    return 0
+  fi
   [[ -t 0 && -t 1 ]] || return 1
   # Cyrillic and box-drawing glyphs need a UTF-8 locale.
   if [[ "$(locale charmap 2>/dev/null || true)" != UTF-8 ]]; then
@@ -188,6 +198,11 @@ ui_lost(){
 # ui_call JSON — one dialog; result in UI_RC / UI_VAL.
 ui_call(){
   local len
+  if [[ $UI_MODE == remote ]]; then
+    UI_RC=0
+    UI_VAL=$(printf '%s' "$1" | python3 -I "$BASE/controlplane/xrserver/bridge.py" "$XR_REMOTE_DIR") || UI_RC=$?
+    return 0
+  fi
   if [[ $UI_MODE == tui ]]; then
     if ( set +e; trap - ERR; printf '%s\n' "$1" >&"$TUI_REQ" ) 2>/dev/null \
        && IFS=' ' read -r UI_RC len <&"$TUI_RESP"; then
@@ -234,9 +249,10 @@ tui_yesno(){
   return "$UI_RC"
 }
 tui_input(){
-  local jt jx jd
+  local jt jx jd secret=''
+  if [[ "${TUI_SECRET:-0}" == 1 || "$1 $2" =~ [Пп]арол|[Тт]окен|[Pp]assword ]]; then secret=',"password":true'; fi
   _jesc "$1"; jt=$JESC; _jesc "$2"; jx=$JESC; _jesc "${3:-}"; jd=$JESC
-  ui_call "{\"cmd\":\"input\",\"title\":\"$jt\",\"text\":\"$jx\",\"default\":\"$jd\",\"ctx\":\"$(_ctx)\"$(_logo)}"
+  ui_call "{\"cmd\":\"input\",\"title\":\"$jt\",\"text\":\"$jx\",\"default\":\"$jd\",\"ctx\":\"$(_ctx)\"$secret$(_logo)}"
   ((UI_RC == 0)) || return 1
   printf '%s' "$UI_VAL"
 }
@@ -309,7 +325,7 @@ tui_suspend(){ [[ $UI_MODE == tui ]] && ui_call '{"cmd":"suspend"}'; return 0; }
 tui_resume(){ [[ $UI_MODE == tui ]] && ui_call '{"cmd":"resume"}'; return 0; }
 # Messages produced by an operation are collected and shown once it finishes.
 note(){
-  if [[ $UI_MODE == tui ]]; then NOTES+=("$*")
+  if [[ $UI_MODE == tui || $UI_MODE == remote ]]; then NOTES+=("$*")
   elif [[ $UI_MODE == cli ]]; then ui_tty_print "$*"
   else printf '%s\n' "$*" | sed 's/{\(\/\|[a-z]*\)}//g'; fi
 }
@@ -319,11 +335,12 @@ flush_notes(){
   text=$(printf '%s\n' "${NOTES[@]}")
   NOTES=()
   tui_msg "${1:-Результат}" "$text"
+  if [[ $UI_MODE == remote && -f "$XR_REMOTE_DIR/restart-web" ]]; then exit 0; fi
 }
 
 # Progress of long operations: phases with ✓/spinner/✗ and a progress bar.
 ui_redraw(){
-  [[ $UI_ACTIVE == 1 && $UI_MODE == tui ]] || return 0
+  [[ $UI_ACTIVE == 1 && ( $UI_MODE == tui || $UI_MODE == remote ) ]] || return 0
   local jt jp
   _jesc "$UI_TITLE"; jt=$JESC; _jarr "${UI_PHASES[@]}"; jp=$JARR; _jarr "${UI_STATES[@]}"
   ui_call "{\"cmd\":\"gauge\",\"title\":\"$jt\",\"phases\":$jp,\"states\":$JARR,\"pct\":$PCT,\"ctx\":\"$(_ctx)\"}"
@@ -333,7 +350,7 @@ ui_start(){
   UI_TITLE=$heading; UI_PHASES=("$@"); UI_STATES=(); PCT=0; UI_PHASE_INDEX=-1
   for p in "$@"; do UI_STATES+=(pending); done
   UI_ACTIVE=1
-  if [[ $UI_MODE == tui ]]; then ui_redraw
+  if [[ $UI_MODE == tui || $UI_MODE == remote ]]; then ui_redraw
   elif [[ $UI_MODE == cli ]]; then ui_tty_print "{accent}◆ $heading{/}"
   else printf '◆ %s\n' "$heading"; fi
 }
@@ -354,7 +371,7 @@ ui_stage(){
   fi
   UI_PHASE_INDEX=$found
   UI_STATES[found]=current
-  if [[ $UI_MODE == tui ]]; then ui_redraw
+  if [[ $UI_MODE == tui || $UI_MODE == remote ]]; then ui_redraw
   elif [[ $UI_MODE == cli ]]; then ui_tty_print "  {accent}➜{/} $title"
   else printf '  ➜ %s\n' "$title"; fi
 }
@@ -365,7 +382,7 @@ ui_stop(){
     if [[ $result == complete ]]; then UI_STATES[UI_PHASE_INDEX]='done'; else UI_STATES[UI_PHASE_INDEX]=failed; fi
   fi
   [[ $result == complete ]] && PCT=100
-  if [[ $UI_MODE == tui ]]; then
+  if [[ $UI_MODE == tui || $UI_MODE == remote ]]; then
     ui_redraw
     sleep 0.4
   elif [[ $UI_MODE == cli ]]; then
@@ -397,7 +414,7 @@ unexpected_failure(){
 trap 'unexpected_failure "$?" "$LINENO"' ERR
 msg(){ ui_stage "$*"; }
 warn(){
-  if [[ $UI_MODE == tui ]]; then NOTES+=("⚠ $*")
+  if [[ $UI_MODE == tui || $UI_MODE == remote ]]; then NOTES+=("⚠ $*")
   elif [[ $UI_MODE == cli ]]; then ui_tty_print "{yellow}⚠ $*{/}"
   else printf '%s⚠ %s%s\n' "$C_YELLOW" "$*" "$C_RESET" >&2; fi
 }
@@ -424,13 +441,18 @@ die(){
 }
 progress(){
   PCT=$1
-  if [[ $UI_ACTIVE == 1 && $UI_MODE == tui ]]; then ui_redraw
+  if [[ $UI_ACTIVE == 1 && ( $UI_MODE == tui || $UI_MODE == remote ) ]]; then ui_redraw
   elif [[ $UI_MODE == '' ]]; then printf '%s  %3d%%%s  %s\n' "$C_BLUE" "$PCT" "$C_RESET" "${2:-}"; fi
 }
 step(){ progress "$1" "${2:-}"; }
 # Commands started while the UI runs must not inherit its FIFOs or the saved
 # terminal descriptors (a daemonised child would keep them open forever).
 run(){
+  # Package post-install daemons must not retain the deployment flock.
+  if [[ -n "${CONTROL_LOCK_FD:-}" ]]; then
+    ( exec {CONTROL_LOCK_FD}>&-; CONTROL_LOCK_FD=''; run "$@" )
+    return $?
+  fi
   if [[ $UI_MODE == tui ]]; then
     "$@" >>"$LOG" 2>&1 {TUI_REQ}>&- {TUI_RESP}>&- {UI_OUT_FD}>&- {UI_ERR_FD}>&-
   else
@@ -543,10 +565,14 @@ save_state(){
     printf 'OLD_SUB_PORT=%q\n' "${OLD_SUB_PORT:-}"
     printf 'OLD_SUB_SCHEME=%q\n' "${OLD_SUB_SCHEME:-}"
     printf 'OLD_DOMAINS=%q\n' "${OLD_DOMAINS:-}"
+    printf 'CONTROL_PATH=%q\n' "${CONTROL_PATH:-}"
+    printf 'CONTROL_PORT=%q\n' "${CONTROL_PORT:-}"
+    printf 'WEBUI_ENABLED=%q\n' "${WEBUI_ENABLED:-0}"
   } > "$tmp"
   chmod 600 "$tmp"; mv -f "$tmp" "$STATE"
   # Panel port/path may have changed: keep the activity timer's API address current.
   write_helper_env
+  control_config_sync
 }
 load_state(){
   [[ -r "$STATE" ]] || die "Файл $STATE отсутствует."
@@ -554,6 +580,12 @@ load_state(){
   [[ $(stat -c %u "$STATE") == 0 && $(stat -c %a "$STATE") == 600 ]] || die "Небезопасные права у $STATE"
   # shellcheck disable=SC1090
   source "$STATE"
+  CONTROL_PATH=${CONTROL_PATH:-}; CONTROL_PORT=${CONTROL_PORT:-}
+  WEBUI_ENABLED=${WEBUI_ENABLED:-0}
+  [[ "$WEBUI_ENABLED" =~ ^[01]$ ]] || die 'Неверный флаг WebUI.'
+  if [[ -n "$CONTROL_PATH$CONTROL_PORT" ]]; then
+    [[ "$CONTROL_PATH" =~ ^[A-Za-z0-9_-]{24,64}$ ]] && valid_port "$CONTROL_PORT" || die 'Неверные параметры WebUI.'
+  fi
   PANEL_INSTALLED=${PANEL_INSTALLED:-1}
   PROXY_INSTALLED=${PROXY_INSTALLED:-1}
   TLS_MODE=${TLS_MODE:-proxy}
@@ -627,6 +659,9 @@ Mihomo/Clash:          $clash_url
 
 ВАЖНО: этот файл содержит учётные данные. Храни его конфиденциально (chmod 600).
 EOF
+  if [[ "${WEBUI_ENABLED:-0}" == 1 && -n "${CONTROL_PATH:-}" ]]; then
+    printf '\nWebUI:                 https://%s/%s/\nПароль WebUI:          %s/webui-password.txt\n' "$DOMAIN" "$CONTROL_PATH" "$BASE" >> "$INFO"
+  fi
   chmod 600 "$INFO"
   # Keep an existing PDF in step with the new parameters (best effort).
   if [[ -f "$PDF_FILE" ]] && declare -F write_pdf >/dev/null; then write_pdf || :; fi
@@ -662,6 +697,8 @@ write_caddy(){
 }
 write_caddy_body(){
   local target=$1 wd; wd=$(web_dir)
+  local subscription_port=$SUB_PORT
+  [[ -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" ]] && subscription_port=$CONTROL_PORT
   local acme=''
   [[ -s "$wd/acme-email" ]] && acme=$(head -n1 "$wd/acme-email")
   [[ "$acme" =~ ^[^[:space:]@{}]+@[^[:space:]@{}]+$ ]] || acme=''
@@ -680,6 +717,15 @@ $DOMAIN {
         -Server
     }
 EOF
+  if [[ "${WEBUI_ENABLED:-0}" == 1 && -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" ]]; then
+    cat >> "$target" <<EOF
+    redir /$CONTROL_PATH /$CONTROL_PATH/ 308
+    @controlplane path /$CONTROL_PATH/*
+    handle @controlplane {
+        reverse_proxy 127.0.0.1:$CONTROL_PORT
+    }
+EOF
+  fi
   if [[ "${PANEL_INSTALLED:-1}" == 1 ]]; then
     cat >> "$target" <<EOF
     redir /$PANEL_PATH /$PANEL_PATH/ 308
@@ -689,7 +735,7 @@ EOF
     }
     @subscriptions path /$SUB_PATH/* /$JSON_PATH/* /$CLASH_PATH/*
     handle @subscriptions {
-        reverse_proxy 127.0.0.1:$SUB_PORT
+        reverse_proxy 127.0.0.1:$subscription_port
     }
 EOF
   fi
@@ -771,6 +817,8 @@ caddy_keep_manual(){
 
 write_nginx(){
   local mode=${1:-full} target=${2:-/etc/nginx/sites-available/3x-ui_reverse.conf}
+  local subscription_port=$SUB_PORT
+  [[ -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" ]] && subscription_port=$CONTROL_PORT
   mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
   cat > "$target" <<EOF
 # Managed by 3x-ui_reverse. Do not edit here; use: 3x-ui_reverse
@@ -801,6 +849,19 @@ server {
     root $SITE;
     index index.html;
 EOF
+    if [[ "${WEBUI_ENABLED:-0}" == 1 && -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" ]]; then
+      cat >> "$target" <<EOF
+    location = /$CONTROL_PATH { return 308 /$CONTROL_PATH/; }
+    location ^~ /$CONTROL_PATH/ {
+        proxy_http_version 1.1;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_read_timeout 120s;
+        proxy_pass http://127.0.0.1:$CONTROL_PORT;
+    }
+EOF
+    fi
     if [[ "${PANEL_INSTALLED:-1}" == 1 ]]; then
       cat >> "$target" <<EOF
     location = /$PANEL_PATH { return 308 /$PANEL_PATH/; }
@@ -826,7 +887,7 @@ EOF
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header X-Forwarded-Port 443;
-        proxy_pass http://127.0.0.1:$SUB_PORT;
+        proxy_pass http://127.0.0.1:$subscription_port;
     }
 EOF
     done
@@ -1484,6 +1545,11 @@ $bbr_text
 }
 install_summary(){
   show_info_color
+  if [[ "${WEBUI_ENABLED:-0}" == 1 && -n "${CONTROL_PATH:-}" ]]; then
+    color_value 'WebUI' "https://$DOMAIN/$CONTROL_PATH/" "$C_GREEN"
+    color_value 'Пароль WebUI' "$BASE/webui-password.txt" "$C_DIM"
+    copy_item 'WebUI' "https://$DOMAIN/$CONTROL_PATH/"
+  fi
   if helper sub-id user1 >/dev/null 2>&1; then
     printf '  ● ПОЛЬЗОВАТЕЛЬ user1\n'
     print_user_links user1 || :
@@ -1741,6 +1807,7 @@ uninstall_all(){
   if [[ "${PROXY_INSTALLED:-1}" == 1 ]]; then run systemctl disable --now "$PROXY" || true; fi
   run systemctl disable --now 3x-ui-reverse-cert-renew.timer || true
   run systemctl disable --now "$ACTIVITY_UNIT.timer" || true
+  run systemctl disable 3x-ui-reverse-web 3x-ui-reverse-telegram || true
   step 20 'Службы остановлены'
 
   msg 'Удаляем 3x-ui и системные настройки'
@@ -1769,6 +1836,7 @@ uninstall_all(){
   fi
   rm -f /etc/systemd/system/3x-ui-reverse-cert-renew.service /etc/systemd/system/3x-ui-reverse-cert-renew.timer
   rm -f "/etc/systemd/system/$ACTIVITY_UNIT.service" "/etc/systemd/system/$ACTIVITY_UNIT.timer"
+  rm -f /etc/systemd/system/3x-ui-reverse-web.service /etc/systemd/system/3x-ui-reverse-telegram.service
   if [[ "${TLS_MODE:-proxy}" == direct ]]; then
     if [[ -x /root/.acme.sh/acme.sh ]]; then
       run /root/.acme.sh/acme.sh --remove -d "$DOMAIN" || :
@@ -1780,6 +1848,10 @@ uninstall_all(){
   step 85 'Прокси и таймеры удалены'
 
   msg 'Удаляем сертификаты, сайт, параметры и команду'
+  if [[ $UI_MODE == remote ]]; then
+    tui_msg 'Удаление' 'После продолжения будут удалены данные и служба WebUI. Соединение с сервером завершится.'
+    UI_MODE=''; TUI_OK=0; UI_DIR=''
+  fi
   [[ ! -L "$SELF" ]] || die "Путь $SELF стал ссылкой: ручная проверка обязательна."
   rm -f -- "$SELF"
   # BASE contains secrets: all backups, certificates, generated installers and logs.
@@ -1787,6 +1859,7 @@ uninstall_all(){
   PCT=100
   ui_redraw
   ui_stop
+  systemctl stop --no-block 3x-ui-reverse-web 3x-ui-reverse-telegram >/dev/null 2>&1 || :
   tui_msg 'Удаление завершено' 'Полное удаление завершено.
 
 Пакеты общего назначения (curl, python3 и др.) оставлены для других программ.
@@ -3173,7 +3246,12 @@ menu_settings(){
          4 'Изменить порт подписок' \
          5 'Изменить путь подписок' \
          7 "Страница подписки"$'\t{dim}оформление ссылки подписки в браузере{/}' \
-         8 "Сменить основной домен"$'\t{dim}'"$DOMAIN"$'{/}') || return 0
+         8 "Сменить основной домен"$'\t{dim}'"$DOMAIN"$'{/}' \
+         9 'WebUI и Telegram') || return 0
+    if [[ "$ch" == 9 ]]; then
+      menu_control
+      continue
+    fi
     if [[ "${PANEL_INSTALLED:-1}" != 1 ]]; then
       tui_msg 'Панель удалена' 'Восстанови её: Обслуживание → Переустановить 3x-ui.'; continue
     fi
@@ -3262,6 +3340,20 @@ restart_services(){
 }
 edit_proxy_config(){
   if [[ "${PROXY_INSTALLED:-1}" != 1 ]]; then tui_msg 'Нет прокси' 'Прокси не установлен.'; return 0; fi
+  if [[ $UI_MODE == remote ]]; then
+    local content jt jd backup
+    content=$(cat "$(proxy_conf)")
+    _jesc 'Конфигурация прокси'; jt=$JESC; _jesc "$content"; jd=$JESC
+    ui_call "{\"cmd\":\"edit\",\"title\":\"$jt\",\"text\":\"Сохрани изменения. Конфигурация будет проверена перед применением.\",\"default\":\"$jd\"}"
+    ((UI_RC == 0)) || return 0
+    backup=$(mktemp "$BASE/proxy-edit.XXXXXXXX")
+    cp -a "$(proxy_conf)" "$backup"
+    printf '%s\n' "$UI_VAL" >"$(proxy_conf)"
+    if validate_proxy && reload_proxy; then note '✓ Конфигурация применена.'
+    else cp -a "$backup" "$(proxy_conf)"; reload_proxy || :; warn 'Конфигурация не прошла проверку. Прежняя версия восстановлена.'; fi
+    rm -f -- "$backup"
+    return 0
+  fi
   tui_yesno 'Редактирование' "Откроется редактор для $(proxy_conf).
 После выхода конфигурация будет проверена и применена." 'Открыть' 'Отмена' yes || return 0
   local editor=${EDITOR:-}
@@ -3875,6 +3967,284 @@ docker_install_screen(){
   fi
 }
 
+# ---- WebUI, personalized subscriptions and the Telegram controller
+control_config_sync(){
+  [[ -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" && -f "$BASE/controlplane/deploy.py" ]] || return 0
+  local changed
+  changed=$(python3 "$BASE/controlplane/deploy.py" --config "$BASE/controlplane.json" \
+    --domain "$DOMAIN" --path "$CONTROL_PATH" --port "$CONTROL_PORT" \
+    --panel-port "$PANEL_PORT" --panel-path "$PANEL_PATH" --sub-port "$SUB_PORT" \
+    --sub-path "$SUB_PATH" --json-path "$JSON_PATH" --clash-path "$CLASH_PATH" --webui-enabled "${WEBUI_ENABLED:-0}") || return 1
+  if [[ "$changed" == changed ]]; then control_restart_web || return 1; fi
+}
+
+control_restart_web(){
+  if [[ $UI_MODE == remote ]]; then
+    touch "$XR_REMOTE_DIR/restart-web"
+    printf 'Параметры сохранены. WebUI перезапускается. Войди снова: https://%s/%s/\n' "$DOMAIN" "$CONTROL_PATH"
+    note "Параметры сохранены. Служба WebUI перезапустится. Войди снова: https://$DOMAIN/$CONTROL_PATH/"
+  else
+    run systemctl try-restart 3x-ui-reverse-web
+  fi
+}
+
+control_assets(){
+  local destination=$1 source=$SOURCE_DIR archive unpack repo
+  if [[ ! -f "$source/controlplane/xrserver/app.py" || ! -f "$source/webui/dist/index.html" ]]; then
+    repo=$(update_repo)
+    [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+    archive=$destination/source.tar.gz; unpack=$destination/source
+    mkdir -p "$unpack"
+    run curl -fsSL --retry 3 "https://github.com/$repo/archive/refs/tags/$VERSION.tar.gz" -o "$archive" || return 1
+    run tar -xzf "$archive" --strip-components=1 -C "$unpack" || return 1
+    source=$unpack
+    [[ -f "$source/controlplane/xrserver/app.py" && -f "$source/webui/dist/index.html" ]] || return 1
+  fi
+  mkdir -p "$destination/package/webui"
+  cp -a "$source/controlplane/." "$destination/package/" || return 1
+  cp -a "$source/webui/dist" "$destination/package/webui/" || return 1
+  cp -a "$source/telegrambot" "$destination/package/telegrambot" || return 1
+}
+
+control_install(){
+  if [[ $UI_MODE == remote ]]; then
+    run systemd-run --unit="3xr-web-update-$(date +%s)" --on-active=4s "$SELF" webui update || return 1
+    note 'Обновление WebUI запланировано. Через несколько секунд соединение перезапустится. Обнови страницу после завершения.'
+    return 0
+  fi
+  local CONTROL_LOCK_FD install_rc=0
+  exec {CONTROL_LOCK_FD}>"$BASE/.control-install.lock" || return 1
+  if ! flock -n "$CONTROL_LOCK_FD"; then
+    exec {CONTROL_LOCK_FD}>&-
+    warn 'Установка или обновление WebUI уже выполняется.'
+    return 1
+  fi
+  control_install_transaction "${1:-1}" || install_rc=$?
+  exec {CONTROL_LOCK_FD}>&-
+  return "$install_rc"
+}
+
+control_install_transaction(){
+  [[ "${PROXY_INSTALLED:-1}" == 1 && "${TLS_MODE:-proxy}" == proxy ]] || {
+    warn 'Для WebUI требуется Caddy или Nginx на основном домене.'; return 1;
+  }
+  if [[ "$0" != "$SELF" || ! -x "$SELF" ]]; then
+    install_self || { warn 'Не удалось обновить управляющую команду для WebUI.'; return 1; }
+  fi
+  local work password='' old_path=${CONTROL_PATH:-} old_port=${CONTROL_PORT:-} old_webui=${WEBUI_ENABLED:-0} proxy_backup
+  work=$(mktemp -d "$BASE/control-install.XXXXXXXX") || return 1
+  if ! control_assets "$work"; then
+    rm -rf -- "$work"
+    warn 'Не удалось получить сборку WebUI. Запусти установщик из полного репозитория со собранным webui/dist или из опубликованного релиза.'
+    return 1
+  fi
+  if ! run apt-get update || ! run env DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv; then
+    rm -rf -- "$work"; return 1
+  fi
+  if ! run python3 -m venv "$work/package/.venv" || \
+     ! run "$work/package/.venv/bin/python" -m pip install -r "$work/package/requirements.txt"; then
+    rm -rf -- "$work"; return 1
+  fi
+  CONTROL_PATH=${CONTROL_PATH:-$(rand 36)}
+  CONTROL_PORT=${CONTROL_PORT:-$(newport)}
+  WEBUI_ENABLED=${1:-1}
+  proxy_backup=$work/proxy.conf
+  cp -a "$(proxy_conf)" "$proxy_backup" || { rm -rf -- "$work"; return 1; }
+  [[ ! -f "$BASE/controlplane.json" ]] || cp -a "$BASE/controlplane.json" "$work/config.json"
+  if [[ -d "$BASE/controlplane" ]]; then mv -- "$BASE/controlplane" "$work/previous" || return 1; fi
+  if ! mv -- "$work/package" "$BASE/controlplane"; then
+    [[ ! -d "$work/previous" ]] || mv -- "$work/previous" "$BASE/controlplane"
+    CONTROL_PATH=$old_path; CONTROL_PORT=$old_port; WEBUI_ENABLED=$old_webui
+    rm -rf -- "$work"; return 1
+  fi
+  if [[ ! -f "$BASE/controlplane.json" ]]; then
+    password=$(rand 28)
+    printf '{}\n' >"$BASE/controlplane.json"
+  fi
+  chmod 600 "$BASE/controlplane.json"
+  if control_activate "$password" && control_wait && update_proxy_safe && save_state; then
+    if [[ -f /etc/systemd/system/3x-ui-reverse-telegram.service ]]; then
+      run systemctl try-restart 3x-ui-reverse-telegram || warn 'Не удалось перезапустить Telegram-бота после обновления.'
+    fi
+    rm -rf -- "$work"
+    if [[ "$WEBUI_ENABLED" == 1 ]]; then
+      note "{green}✓ WebUI: https://$DOMAIN/$CONTROL_PATH/{/}"
+      [[ -z "$password" ]] || note "Пароль WebUI: $password\nСохранён в $BASE/webui-password.txt (chmod 600)."
+    else note '✓ Служба персональной маршрутизации установлена.'; fi
+    return 0
+  fi
+  # A failed deployment must restore subscription routing and the previous service.
+  cp -a "$proxy_backup" "$(proxy_conf)"; reload_proxy || :
+  run systemctl stop 3x-ui-reverse-web || :
+  rm -rf -- "$BASE/controlplane"
+  if [[ -d "$work/previous" ]]; then mv -- "$work/previous" "$BASE/controlplane"; fi
+  if [[ -f "$work/config.json" ]]; then cp -a "$work/config.json" "$BASE/controlplane.json"
+  else
+    rm -f -- "$BASE/controlplane.json" "$BASE/webui-password.txt" /etc/systemd/system/3x-ui-reverse-web.service
+    run systemctl daemon-reload || :
+  fi
+  CONTROL_PATH=$old_path; CONTROL_PORT=$old_port; WEBUI_ENABLED=$old_webui
+  [[ -z "$old_path" ]] || run systemctl start 3x-ui-reverse-web || :
+  rm -rf -- "$work"
+  warn 'Установка WebUI прервана. Прежняя конфигурация прокси восстановлена.'
+  return 1
+}
+
+control_activate(){
+  local password=$1
+  # Write config before the first start. Passwords are passed over stdin.
+  python3 "$BASE/controlplane/deploy.py" --config "$BASE/controlplane.json" \
+    --domain "$DOMAIN" --path "$CONTROL_PATH" --port "$CONTROL_PORT" \
+    --panel-port "$PANEL_PORT" --panel-path "$PANEL_PATH" --sub-port "$SUB_PORT" \
+    --sub-path "$SUB_PATH" --json-path "$JSON_PATH" --clash-path "$CLASH_PATH" --webui-enabled "${WEBUI_ENABLED:-0}" >>"$LOG" || return 1
+  if [[ -n "$password" ]]; then
+    printf '%s' "$password" | (cd "$BASE/controlplane" && .venv/bin/python -m xrserver init --config "$BASE/controlplane.json" --password-stdin) >>"$LOG" 2>&1 || return 1
+    printf '%s\n' "$password" >"$BASE/webui-password.txt"
+    chmod 600 "$BASE/webui-password.txt"
+  fi
+  cat > /etc/systemd/system/3x-ui-reverse-web.service <<EOF
+[Unit]
+Description=3x-ui_reverse WebUI and subscription gateway
+After=network-online.target x-ui.service
+Wants=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=$BASE/controlplane
+ExecStart=$BASE/controlplane/.venv/bin/python -m xrserver --config $BASE/controlplane.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/3x-ui-reverse-web.service
+  run systemctl daemon-reload || return 1
+  run systemctl enable --now 3x-ui-reverse-web && run systemctl restart 3x-ui-reverse-web
+}
+
+control_wait(){
+  local i
+  for ((i=0; i<40; i++)); do
+    curl -fsS --max-time 2 "http://127.0.0.1:$CONTROL_PORT/$CONTROL_PATH/api/auth/session" >/dev/null 2>&1 && return 0
+    # An unauthenticated session endpoint can legitimately return 401.
+    [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$CONTROL_PORT/$CONTROL_PATH/api/auth/session") == 401 ]] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+control_request(){
+  python3 "$BASE/controlplane/client.py" "$BASE/controlplane.json" "$@"
+}
+
+control_telegram_setup(){
+  local token admins
+  if [[ ! -f "$BASE/controlplane.json" ]]; then
+    with_progress 'Telegram' 'Установка локальной службы управления' control_install 0 || return 1
+  fi
+  token=$(tui_input 'Telegram-бот' 'Токен бота, созданного через @BotFather:') || return 0
+  [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { tui_msg 'Telegram' 'Неверный формат токена.'; return 0; }
+  admins=$(tui_input 'Администраторы бота' 'Твои числовые Telegram user ID через запятую:') || return 0
+  [[ "$admins" =~ ^[0-9]+(,[0-9]+)*$ ]] || { tui_msg 'Telegram' 'Нужен список числовых ID через запятую.'; return 0; }
+  printf '%s\n%s\n' "$token" "$admins" | python3 "$BASE/controlplane/client.py" "$BASE/controlplane.json" bot-env "$BASE/telegrambot.env" || return 1
+  cat > /etc/systemd/system/3x-ui-reverse-telegram.service <<EOF
+[Unit]
+Description=3x-ui_reverse Telegram controller
+After=network-online.target 3x-ui-reverse-web.service
+Wants=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=$BASE/controlplane
+EnvironmentFile=$BASE/telegrambot.env
+ExecStart=/usr/bin/python3 -m telegrambot
+Restart=on-failure
+RestartSec=5
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/3x-ui-reverse-telegram.service
+  run systemctl daemon-reload && run systemctl enable --now 3x-ui-reverse-telegram && run systemctl restart 3x-ui-reverse-telegram || return 1
+  tui_msg 'Telegram' '{green}✓ Бот запущен. Управление разрешено указанным ID в личном чате.{/}'
+}
+
+control_routing_choices(){
+  local field=$1 scope=$2 target=$3 id label selected
+  local -a items=()
+  while IFS=$'\t' read -r id label selected; do
+    [[ -n "$id" ]] && items+=("$id" "$label" "$selected")
+  done < <(control_request choices "$scope" "$target" "$field")
+  tui_checklist 'Конструктор маршрутизации' "$4" "${items[@]}"
+}
+
+control_routing_screen(){
+  local scope target='' preset cur id label result services='' direct='' categories='' confirm=''
+  scope=$(tui_menu 'Маршрутизация' 'Для кого изменить правила:' \
+    global 'Общие настройки' group 'Для группы' user 'Для пользователя') || return 0
+  if [[ "$scope" != global ]]; then
+    if [[ "$scope" == group ]]; then read_menu menu-groups; else read_menu menu-users; fi
+    target=$(tui_menu 'Маршрутизация' 'Выбери группу или пользователя:' "${TSV_ITEMS[@]}") || return 0
+  fi
+  local -a items=()
+  if [[ "$scope" != global ]] && tui_yesno 'Наследование' 'Использовать настройки родительского уровня?' 'Наследовать' 'Задать отдельно' no; then
+    control_request reset "$scope" "$target" >>"$LOG" 2>&1 || { tui_msg 'Маршрутизация' "Ошибка. Журнал: $LOG"; return 0; }
+    tui_msg 'Маршрутизация' 'Включено наследование.'; return 0
+  fi
+  cur=$(control_request preset "$scope" "$target") || { tui_msg 'Маршрутизация' 'Служба WebUI недоступна.'; return 0; }
+  while IFS=$'\t' read -r id label; do
+    [[ -n "$id" ]] && items+=("$id" "$label" "$([[ $cur == "$id" ]] && echo ON || echo OFF)")
+  done < <(control_request presets)
+  preset=$(tui_radiolist 'Пресет маршрутизации' 'Правила применяются на устройствах клиентов при обновлении подписки.' "${items[@]}") || return 0
+  if [[ "$preset" == all-vpn ]]; then
+    tui_yesno 'Весь трафик через VPN' '{red}Все публичные адреса будут направлены через VPN, кроме явно заданных исключений. Продолжить?{/}' 'Продолжить' 'Отмена' no || return 0
+    tui_confirm_word 'Подтверждение' 'Включить режим «Всё через VPN»?' 'ВЕСЬ ТРАФИК' || return 0
+    confirm='ВЕСЬ ТРАФИК'
+  fi
+  if [[ "$preset" == custom ]]; then
+    services=$(control_routing_choices services "$scope" "$target" 'Сервисы через VPN:') || return 0
+    categories=$(control_routing_choices categories "$scope" "$target" 'Категории сообщества через VPN:') || return 0
+  fi
+  direct=$(control_routing_choices direct_services "$scope" "$target" 'Исключить компании из VPN вместе с их Android-приложениями:') || return 0
+  if result=$(control_request save "$scope" "$target" "$preset" "$services" "$direct" "$categories" "$confirm" 2>&1); then
+    tui_msg 'Маршрутизация' "$result"
+  else tui_msg 'Маршрутизация' "{red}$result{/}"; fi
+}
+
+menu_control(){
+  local ch password address
+  while :; do
+    address='WebUI отключён'
+    [[ "${WEBUI_ENABLED:-0}" == 1 ]] && address="https://$DOMAIN/$CONTROL_PATH/"
+    ch=$(tui_menu 'WebUI и Telegram' "$address" \
+      install 'Установить / обновить WebUI' password 'Сменить пароль WebUI' \
+      bot 'Настроить Telegram-бота' stopbot 'Остановить Telegram-бота') || return 0
+    case "$ch" in
+      install)
+        tui_yesno 'WebUI' 'Установить службу WebUI и персональных подписок на основном домене?' 'Установить' 'Отмена' no || continue
+        with_progress 'WebUI' 'Установка службы и настройка прокси' control_install || warn "Подробности: $LOG"
+        flush_notes 'WebUI' ;;
+      password)
+        [[ -f "$BASE/controlplane.json" ]] || { tui_msg 'WebUI' 'Сначала установи WebUI.'; continue; }
+        password=$(tui_input 'Пароль WebUI' 'Новый пароль (не менее 12 символов):') || continue
+        ((${#password} >= 12)) || { tui_msg 'WebUI' 'Нужно не менее 12 символов.'; continue; }
+        printf '%s' "$password" | (cd "$BASE/controlplane" && .venv/bin/python -m xrserver init --config "$BASE/controlplane.json" --password-stdin) >>"$LOG" 2>&1 || return 1
+        printf '%s\n' "$password" >"$BASE/webui-password.txt"; chmod 600 "$BASE/webui-password.txt"
+        control_restart_web
+        tui_msg 'WebUI' 'Пароль изменён.' ;;
+      bot) control_telegram_setup ;;
+      stopbot)
+        if [[ $UI_MODE == remote ]]; then
+          touch "$XR_REMOTE_DIR/stop-telegram"
+          tui_msg 'Telegram' 'Бот будет остановлен после подтверждения. Для запуска снова используй WebUI или терминал.'
+          exit 0
+        fi
+        run systemctl disable --now 3x-ui-reverse-telegram || : ;;
+    esac
+    flush_notes 'WebUI и Telegram'
+  done
+}
+
 start_menu(){
   first_run_prepare
   local ch os
@@ -4124,10 +4494,14 @@ routing_mode_screen(){
 {bold}Через сервер{/} — через inbound этой панели (сервер за границей).
 
 {dim}Списки: runetfreedom (geosite/geoip: ru-blocked, category-ru) и itdoginfo/allow-domains.{/}" \
-       off 'Выключена — весь трафик через сервер' "$([[ $cur == off ]] && echo ON || echo OFF)" \
+       off '{red}Весь трафик через VPN{/}' "$([[ $cur == off ]] && echo ON || echo OFF)" \
        ru-direct 'Российские сайты напрямую, остальное через сервер' "$([[ $cur == ru-direct ]] && echo ON || echo OFF)" \
        blocked-proxy 'Через сервер только заблокированное в РФ, остальное напрямую' "$([[ $cur == blocked-proxy ]] && echo ON || echo OFF)") || return 0
   [[ "$ch" == "$cur" ]] && return 0
+  if [[ "$ch" == off ]]; then
+    tui_yesno 'Весь трафик через VPN' '{red}Включить передачу всего трафика через VPN?{/}' 'Продолжить' 'Отмена' no || return 0
+    tui_confirm_word 'Подтверждение' 'Включить режим «Всё через VPN»?' 'ВЕСЬ ТРАФИК' || return 0
+  fi
   routing_do 'Маршрутизация' 'Записываем правила в подписки' routing-mode "$ch" || return 0
   case "$ch" in
     off) note '○ Маршрутизация выключена: клиенты снова пускают весь трафик через сервер.' ;;
@@ -4176,23 +4550,39 @@ routing_rules_screen(){
 }
 menu_routing(){
   need_panel_api || return 0
-  local ch head
+  if [[ ! -f "$BASE/controlplane.json" ]]; then
+    if tui_yesno 'Персональная маршрутизация' 'Установить локальную службу для пяти пресетов, политик групп и пользователей? WebUI подключается отдельно в настройках.' 'Установить' 'Позже' no; then
+      with_progress 'Маршрутизация' 'Установка локальной службы' control_install 0 || warn "Не удалось установить службу. Журнал: $LOG"
+      flush_notes 'Маршрутизация'
+    fi
+  fi
+  local ch head mode_label=$'Режим\t{dim}РФ напрямую / только заблокированное через сервер{/}'
   while :; do
-    head=$(helper routing-text 2>>"$LOG") || head='{red}API 3x-ui недоступен{/}'
+    if [[ -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" ]]; then
+      head='Персональные пресеты: общие, для группы и для пользователя.
+Дополнительные домены, списки и правила ниже применяются ко всем подпискам.'
+      mode_label=$'Пресеты и исключения приложений\t{dim}общие / группа / пользователь{/}'
+    else
+      head=$(helper routing-text 2>>"$LOG") || head='{red}API 3x-ui недоступен{/}'
+    fi
     ch=$(tui_menu 'Маршрутизация' "$head
 {dim}Сайты открываются напрямую с устройства клиента или через этот сервер.{/}" \
-         mode $'Режим\t{dim}РФ напрямую / только заблокированное через сервер{/}' \
+         mode "$mode_label" \
          '#Свои правила' '' \
          domains $'Добавить домены или IP\t{dim}напрямую или через сервер{/}' \
          url $'Добавить список по ссылке\t{dim}обновляется раз в сутки{/}' \
          rules $'Свои правила\t{dim}изменить, обновить, удалить{/}' \
+         refresh 'Обновить списки сейчас' \
          '#Справка' '' \
          apps $'Какие приложения поддерживают\t{dim}Happ, v2rayN, Clash…{/}') || return 0
     case "$ch" in
-      mode) routing_mode_screen ;;
+      mode)
+        if [[ -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" ]]; then control_routing_screen
+        else routing_mode_screen; fi ;;
       domains) routing_add_screen domains ;;
       url) routing_add_screen url ;;
       rules) routing_rules_screen ;;
+      refresh) routing_do 'Маршрутизация' 'Обновляем списки' routing-refresh || : ;;
       apps) tui_msg 'Маршрутизация в приложениях' "$(routing_apps_text)" ;;
     esac
     flush_notes
@@ -6797,9 +7187,26 @@ def cmd_add_user(args, quiet=False):
         print(find_client(email).get('subId', ''))
 
 
+def control_policy_store():
+    path = os.path.join(STATE_DIR, 'controlplane.json')
+    if not os.path.isfile(path):
+        return None
+    with open(path) as stream:
+        config = json.load(stream)
+    filename = config.get('database_path') or os.path.join(STATE_DIR, 'controlplane.sqlite3')
+    if not os.path.isfile(filename):
+        return None
+    sys.path.insert(0, os.path.join(STATE_DIR, 'controlplane'))
+    from xrserver.policies import PolicyStore
+    return PolicyStore(filename)
+
+
 def cmd_del_user(args):
+    store = control_policy_store()
     find_client(args[0])
     ok(call('/clients/del/' + urllib.parse.quote(args[0], safe=''), {}), 'удаление пользователя')
+    if store:
+        store.delete('user', args[0])
 
 
 def cmd_sub_id(args):
@@ -6832,16 +7239,30 @@ def cmd_set_group(args):
 
 
 def cmd_group_create(args):
+    store = control_policy_store()
     ok(call('/clients/groups/create', {'name': check_group(args[0])}), 'создание группы')
+    if store:
+        store.delete('group', args[0])
 
 
 def cmd_group_rename(args):
+    store = control_policy_store()
     ok(call('/clients/groups/rename', {'oldName': args[0], 'newName': check_group(args[1])}),
        'переименование группы')
+    if store:
+        try:
+            store.rename_group(args[0], args[1])
+        except Exception:
+            ok(call('/clients/groups/rename', {'oldName': args[1], 'newName': args[0]}),
+               'возврат имени группы после ошибки переноса политики')
+            raise
 
 
 def cmd_group_delete(args):
+    store = control_policy_store()
     ok(call('/clients/groups/delete', {'name': args[0]}), 'удаление группы')
+    if store:
+        store.delete('group', args[0])
 
 
 def cmd_group_add_users(args):
@@ -9760,7 +10181,21 @@ def cmd_ping(_args):
     ok(call('/inbounds/list', timeout=10), 'проверка API')
 
 
+def cmd_control_snapshot(_args):
+    snap = Snapshot()
+    groups = ok(call('/clients/groups'), 'группы') or []
+    # This endpoint is consumed only by the root-owned control service.
+    clients = [dict(client, online=snap.kind(client) == 'online', state=snap.kind(client)) for client in snap.clients]
+    kinds = [client['state'] for client in clients]
+    stats = {'total': len(clients), 'online': kinds.count('online'),
+             'active': kinds.count('online') + kinds.count('idle'),
+             'expired': kinds.count('expired'), 'depleted': kinds.count('depleted'),
+             'disabled': kinds.count('disabled')}
+    print(json.dumps({'users': clients, 'groups': groups, 'inbounds': snap.ibs, 'stats': stats}, ensure_ascii=False))
+
+
 COMMANDS = {
+    'control-snapshot': cmd_control_snapshot,
     'ping': cmd_ping, 'pick-sni': None, 'create-inbounds': cmd_create_inbounds,
     'inbounds': cmd_inbounds, 'ports': cmd_ports, 'ports-all': cmd_ports_all, 'all-ports': cmd_all_ports,
     'check-port': cmd_check_port, 'check-name': cmd_check_name, 'sni-list': cmd_sni_list,
@@ -11079,10 +11514,11 @@ do_update(){
 Предыдущая версия: $backup
 
 Интерфейс перезапустится в новой версии."
-  local mode_flag=--tui
-  [[ $UI_MODE == cli ]] && mode_flag=--cli
+  local -a mode_flags=(--tui)
+  [[ $UI_MODE == cli ]] && mode_flags=(--cli)
+  [[ $UI_MODE == remote ]] && mode_flags=(--remote "${XR_REMOTE_SECTION:-manager}")
   ui_shutdown
-  exec "$SELF" "$mode_flag"
+  exec "$SELF" "${mode_flags[@]}"
 }
 menu_version(){
   local repo cached tag sha rel status ch out shown
@@ -11252,6 +11688,7 @@ usage(){
 
 Команды:
   info | status                         параметры и ссылки | состояние служб
+  webui install|update|info             WebUI, персональные подписки и адрес входа
   pdf                                   (пере)создать PDF с параметрами
   bbr [on|off]                          TCP BBR + CAKE: состояние | включить | выключить
   diag iperf [--full]                   скорость до 5 городов России (iPerf3)
@@ -11463,6 +11900,12 @@ cli_cmd(){
       case "$sub" in
         list|show) helper routing-text; printf '\n'; helper routing-rules | sed 's/\t/  /g' ;;
         mode) [[ -n "${3:-}" ]] || die 'routing mode off|ru-direct|blocked-proxy'
+              if [[ -n "${CONTROL_PATH:-}" && -f "$BASE/controlplane.json" ]]; then
+                local confirmed=0
+                [[ " $* " == *' --confirm-all '* ]] && confirmed=1
+                control_request legacy-mode global '' "$3" "$(cli_opt confirm-phrase "$@")" "$confirmed" || exit 1
+                return 0
+              fi
               r=$(helper routing-mode "$3"); routing_timer_sync; helper routing-text
               grep -q '^lists_missing=1' <<< "$r" && warn 'Список заблокированного не скачался — JSON-подписка получит его при следующем обновлении.'
               grep -q '^happ_dropped=' <<< "$r" && warn "В Happ/INCY не поместились свои записи: $(sed -n 's/^happ_dropped=//p' <<< "$r")"
@@ -11607,9 +12050,40 @@ main_interactive(){
   if [[ -f "$STATE" ]]; then manager; else start_menu; fi
 }
 
+remote_main(){
+  local section=${1:-manager}
+  UI_WANT=remote
+  export XR_REMOTE_SECTION=$section
+  ui_init || die 'Не удалось открыть удалённую сессию.'
+  load_state
+  touch "$LOG"; chmod 600 "$LOG"
+  write_helper; write_helper_env
+  case "$section" in
+    manager) manager ;;
+    users) menu_users ;; groups) menu_groups ;; inbounds) menu_inbounds ;;
+    routing) menu_routing ;; web) menu_web ;; nodes) menu_nodes ;;
+    settings) menu_settings ;; service) menu_service ;; version) menu_version ;;
+    remove) menu_remove ;; diag) menu_diag ;; pdf) pdf_screen ;;
+    info) tui_show 'Параметры и ссылки' show_info_color ;;
+    status) tui_show 'Состояние служб' show_status_color ;;
+    docker) docker_install_screen ;; bbr) menu_bbr ;; control) menu_control ;;
+    *) die 'Неизвестный раздел удалённого управления.' ;;
+  esac
+  flush_notes
+}
+
 if [[ "${XUI_REVERSE_LIB_ONLY:-0}" != 1 ]]; then
   xui_resolve_db
   case "${1:-}" in
+    --remote) remote_main "${2:-manager}" ;;
+    webui)
+      [[ $EUID -eq 0 ]] || die 'Запусти через sudo.'
+      load_state; ui_init || :; write_helper; write_helper_env
+      case "${2:-info}" in
+        install|update) control_install; flush_notes 'WebUI' ;;
+        info) printf 'WebUI: https://%s/%s/\nПароль: %s/webui-password.txt\n' "$DOMAIN" "$CONTROL_PATH" "$BASE" ;;
+        *) die 'webui install|update|info' ;;
+      esac ;;
     --cli) UI_WANT=cli; main_interactive ;;
     --tui) UI_WANT=tui; main_interactive ;;
     --repair) ui_init || :; repair_incomplete ;;
